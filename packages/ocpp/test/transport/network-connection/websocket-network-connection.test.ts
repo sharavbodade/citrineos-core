@@ -3,12 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 import * as path from 'path';
 import * as tls from 'tls';
-import type { AddressInfo } from 'net';
+import type { AddressInfo, Socket } from 'net';
 import { OCPPVersion, type WebsocketServerConfig } from '@citrineos/types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import { CacheNamespace } from '@citrineos/base';
-import { ConnectionNotFoundError, WebsocketNetworkConnection } from '@/transport/index.js';
+import { type AuthenticationOptions, CacheNamespace, MemoryCache } from '@citrineos/base';
+import {
+  ConnectedStationFilter,
+  ConnectionNotFoundError,
+  WebsocketNetworkConnection,
+} from '@/transport/index.js';
+import type { IncomingMessage } from 'http';
 import { createTestContainer, mockDeps } from '@test/test-container.js';
 
 const STATION_ID = 'CS001';
@@ -234,6 +239,226 @@ describe('WebsocketNetworkConnection', () => {
       await expect(connection.sendMessage(IDENTIFIER, 'payload')).rejects.toBeInstanceOf(
         ConnectionNotFoundError,
       );
+    });
+
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    }
+
+    function aStatefulCache() {
+      const cache = new MemoryCache();
+      return {
+        cache,
+        setIfNotExist: vi.spyOn(cache, 'setIfNotExist'),
+        remove: vi.spyOn(cache, 'remove'),
+      };
+    }
+
+    async function startServerWithSocketTracker(connection: WebsocketNetworkConnection) {
+      const config = aWebsocketServerConfig();
+      await connection.addWebsocketServer(config);
+      const server = connection.getHttpServers().get(config.id)!;
+      const { port } = server.address() as AddressInfo;
+      const openClient = async () => {
+        const serverSocketClosed = new Promise<void>((resolve) => {
+          server.once('connection', (socket: Socket) => {
+            socket.once('close', () => setImmediate(() => setImmediate(resolve)));
+          });
+        });
+        const station = new WebSocket(
+          `ws://127.0.0.1:${port}/${STATION_ID}`,
+          OCPPVersion.OCPP2_0_1,
+        );
+        client = station;
+        await new Promise((resolve, reject) => {
+          station.once('open', resolve);
+          station.once('error', reject);
+        });
+        return { station, serverSocketClosed };
+      };
+      return { port, openClient };
+    }
+
+    it('aborts setup without claiming a slot when the client closes before setIfNotExist', async () => {
+      const existsGate = deferred<boolean>();
+      const { cache, setIfNotExist, remove } = aStatefulCache();
+      const router = {
+        registerConnection: vi.fn().mockResolvedValue(true),
+        deregisterConnection: vi.fn().mockResolvedValue(true),
+      };
+      const record = vi.fn().mockResolvedValue({ delivered: true });
+      const exists = vi.fn().mockReturnValue(existsGate.promise);
+      networkConnection = new WebsocketNetworkConnection(
+        mockDeps<typeof WebsocketNetworkConnection>({
+          logger,
+          router,
+          cache,
+          authenticator: { authenticate: vi.fn().mockResolvedValue({ identifier: STATION_ID }) },
+          doesChargingStationExistByOcppConnectionName: exists,
+          messagesExchangeSink: { record },
+        }),
+      );
+      const { openClient } = await startServerWithSocketTracker(networkConnection);
+
+      const { station, serverSocketClosed } = await openClient();
+      await vi.waitFor(() => expect(exists).toHaveBeenCalledTimes(1));
+      station.terminate();
+      await serverSocketClosed;
+      existsGate.resolve(true);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(setIfNotExist).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect(router.registerConnection).not.toHaveBeenCalled();
+      expect(router.deregisterConnection).not.toHaveBeenCalled();
+      expect(holdsSocket(networkConnection)).toBe(false);
+      expect(record).not.toHaveBeenCalled();
+    });
+
+    it('releases the cache slot when the client closes while setIfNotExist is pending', async () => {
+      const claimGate = deferred<boolean>();
+      const { cache, setIfNotExist, remove } = aStatefulCache();
+      setIfNotExist.mockImplementationOnce(async (key, value, namespace, ttl) => {
+        const stored = await MemoryCache.prototype.setIfNotExist.call(
+          cache,
+          key,
+          value,
+          namespace,
+          ttl,
+        );
+        await claimGate.promise;
+        return stored;
+      });
+      const router = {
+        registerConnection: vi.fn().mockResolvedValue(true),
+        deregisterConnection: vi.fn().mockResolvedValue(true),
+      };
+      networkConnection = new WebsocketNetworkConnection(
+        mockDeps<typeof WebsocketNetworkConnection>({
+          logger,
+          router,
+          cache,
+          authenticator: { authenticate: vi.fn().mockResolvedValue({ identifier: STATION_ID }) },
+          doesChargingStationExistByOcppConnectionName: vi.fn().mockResolvedValue(true),
+          messagesExchangeSink: { record: vi.fn().mockResolvedValue({ delivered: true }) },
+        }),
+      );
+      const { openClient } = await startServerWithSocketTracker(networkConnection);
+
+      const { station, serverSocketClosed } = await openClient();
+      await vi.waitFor(() => expect(setIfNotExist).toHaveBeenCalledTimes(1));
+      station.terminate();
+      await serverSocketClosed;
+      claimGate.resolve(true);
+
+      await vi.waitFor(() =>
+        expect(remove).toHaveBeenCalledWith(IDENTIFIER, CacheNamespace.Connections),
+      );
+      expect(await cache.get(IDENTIFIER, CacheNamespace.Connections)).toBeNull();
+      expect(router.registerConnection).not.toHaveBeenCalled();
+      expect(router.deregisterConnection).not.toHaveBeenCalled();
+      expect(holdsSocket(networkConnection)).toBe(false);
+    });
+
+    it('deregisters and releases the slot when the client closes during registerConnection', async () => {
+      const registerGate = deferred<boolean>();
+      const { cache, remove } = aStatefulCache();
+      const connectedFilter = new ConnectedStationFilter(
+        mockDeps<typeof ConnectedStationFilter>({ cache, logger }),
+      );
+      const router = {
+        registerConnection: vi
+          .fn()
+          .mockReturnValueOnce(registerGate.promise)
+          .mockResolvedValueOnce(true),
+        deregisterConnection: vi.fn().mockResolvedValue(true),
+      };
+      const record = vi.fn().mockResolvedValue({ delivered: true });
+      networkConnection = new WebsocketNetworkConnection(
+        mockDeps<typeof WebsocketNetworkConnection>({
+          logger,
+          router,
+          cache,
+          authenticator: {
+            authenticate: async (
+              req: IncomingMessage,
+              tenantId: number,
+              options: AuthenticationOptions,
+            ) => {
+              await connectedFilter.authenticate(tenantId, STATION_ID, req, options);
+              return { identifier: STATION_ID };
+            },
+          },
+          doesChargingStationExistByOcppConnectionName: vi.fn().mockResolvedValue(true),
+          getMaxChargingStationsForTenant: vi.fn().mockResolvedValue(1),
+          messagesExchangeSink: { record },
+        }),
+      );
+      const { openClient } = await startServerWithSocketTracker(networkConnection);
+
+      const { station: abandoned, serverSocketClosed } = await openClient();
+      await vi.waitFor(() => expect(router.registerConnection).toHaveBeenCalledTimes(1));
+      abandoned.terminate();
+      await serverSocketClosed;
+      registerGate.resolve(true);
+
+      await vi.waitFor(() =>
+        expect(remove).toHaveBeenCalledWith(IDENTIFIER, CacheNamespace.Connections),
+      );
+      expect(await cache.get(IDENTIFIER, CacheNamespace.Connections)).toBeNull();
+      expect(router.deregisterConnection).toHaveBeenCalledWith(1, STATION_ID);
+      expect(router.deregisterConnection.mock.invocationCallOrder[0]).toBeLessThan(
+        remove.mock.invocationCallOrder[0],
+      );
+      expect(holdsSocket(networkConnection)).toBe(false);
+      expect(record.mock.calls.some(([event]) => event?.type === 'Open')).toBe(false);
+
+      // A reconnect for the same identity (and with tenant limit = 1) must succeed immediately.
+      await openClient();
+      await vi.waitFor(() =>
+        expect(record.mock.calls.filter(([event]) => event?.type === 'Open')).toHaveLength(1),
+      );
+      expect(holdsSocket(networkConnection)).toBe(true);
+    });
+
+    it('keeps an existing connection when a replacement closes before claiming the slot', async () => {
+      const existsGate = deferred<boolean>();
+      const exists = vi.fn().mockResolvedValueOnce(true).mockReturnValueOnce(existsGate.promise);
+      const cache = aCache();
+      const router = {
+        registerConnection: vi.fn().mockResolvedValue(true),
+        deregisterConnection: vi.fn().mockResolvedValue(true),
+      };
+      networkConnection = new WebsocketNetworkConnection(
+        mockDeps<typeof WebsocketNetworkConnection>({
+          logger,
+          router,
+          cache,
+          authenticator: { authenticate: vi.fn().mockResolvedValue({ identifier: STATION_ID }) },
+          doesChargingStationExistByOcppConnectionName: exists,
+          messagesExchangeSink: { record: vi.fn().mockResolvedValue({ delivered: true }) },
+        }),
+      );
+      const { openClient } = await startServerWithSocketTracker(networkConnection);
+
+      const { station: first } = await openClient();
+      await vi.waitFor(() => expect(holdsSocket(networkConnection!)).toBe(true));
+
+      const { station: replacement, serverSocketClosed } = await openClient();
+      await vi.waitFor(() => expect(exists).toHaveBeenCalledTimes(2));
+      replacement.terminate();
+      await serverSocketClosed;
+      existsGate.resolve(true);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(first.readyState).toBe(WebSocket.OPEN);
+      expect(router.deregisterConnection).not.toHaveBeenCalled();
+      expect(holdsSocket(networkConnection)).toBe(true);
+      first.terminate();
     });
   });
 });

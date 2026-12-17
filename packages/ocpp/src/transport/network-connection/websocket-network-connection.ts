@@ -634,10 +634,25 @@ export class WebsocketNetworkConnection implements INetworkConnection {
         },
       );
       return;
-    } else {
-      // Pause the WebSocket event emitter until broker is established
-      ws.pause();
+    }
 
+    // Pause the WebSocket event emitter until broker is established
+    ws.pause();
+    // ws.pause() stops message reads, not socket-level close or error events during the awaits below.
+    let earlyCloseCode: number | undefined;
+    let earlyLogger = this._logger;
+    const onEarlyClose = (code: number) => {
+      earlyCloseCode = code;
+    };
+    const onEarlyError = (error: Error) => {
+      earlyLogger.debug('Websocket error before setup completed', error);
+    };
+    const isClosedDuringSetup = () =>
+      earlyCloseCode !== undefined || ws.readyState !== WebSocket.OPEN;
+    ws.once('close', onEarlyClose);
+    ws.once('error', onEarlyError);
+
+    try {
       const ocppConnectionName = getClientIdFromUrl(req.url as string);
       // Prefer tenant resolved during upgrade; fallback to server-configured tenant.
       const tenantId = this._resolvedTenantIds.get(req) ?? websocketServerConfig.tenantId;
@@ -657,6 +672,31 @@ export class WebsocketNetworkConnection implements INetworkConnection {
       }
       const identifier = createIdentifier(tenantId, ocppConnectionName);
       const connLogger = this._connLogger(identifier);
+      earlyLogger = connLogger;
+
+      const abortIfClosed = async (
+        stage: string,
+        cleanup?: { releaseSlot?: boolean; deregister?: boolean },
+      ): Promise<boolean> => {
+        if (!isClosedDuringSetup()) {
+          return false;
+        }
+        connLogger.info(
+          `Connection ${identifier} closed during setup (${stage}) with code ${earlyCloseCode ?? 1006}; aborting setup`,
+        );
+        ws.terminate();
+        if (cleanup?.deregister) {
+          await this._router.deregisterConnection(tenantId, ocppConnectionName).catch((err) => {
+            connLogger.error(`Failed to deregister connection ${identifier} from router`, err);
+          });
+        }
+        if (cleanup?.releaseSlot) {
+          await this._cache.remove(identifier, CacheNamespace.Connections).catch((err) => {
+            connLogger.error(`Failed to remove connection string ${identifier} from cache`, err);
+          });
+        }
+        return true;
+      };
 
       const checker =
         this._doesChargingStationExistByOcppConnectionName ??
@@ -704,6 +744,10 @@ export class WebsocketNetworkConnection implements INetworkConnection {
         }
       }
 
+      if (await abortIfClosed('before claiming slot')) {
+        return;
+      }
+
       const staleWs = this._identifierConnections.get(identifier);
       if (staleWs) {
         // Detach the close listener so the async close event doesn't race with
@@ -718,6 +762,9 @@ export class WebsocketNetworkConnection implements INetworkConnection {
           connLogger,
         );
         connLogger.warn(`Terminated stale websocket connection`);
+        if (await abortIfClosed('after replacing stale connection')) {
+          return;
+        }
       }
 
       try {
@@ -738,6 +785,9 @@ export class WebsocketNetworkConnection implements INetworkConnection {
           pingInterval * 3,
         );
         if (!claimed) {
+          if (await abortIfClosed('while claiming slot')) {
+            return;
+          }
           connLogger.warn(
             `Connection slot already held for ${identifier}, rejecting new connection`,
           );
@@ -750,6 +800,9 @@ export class WebsocketNetworkConnection implements INetworkConnection {
             1013,
             'Already connected on another instance',
           );
+          return;
+        }
+        if (await abortIfClosed('after claiming slot', { releaseSlot: true })) {
           return;
         }
 
@@ -777,6 +830,17 @@ export class WebsocketNetworkConnection implements INetworkConnection {
           );
           return;
         }
+        if (isClosedDuringSetup()) {
+          const ownsConnection = this._identifierConnections.get(identifier) === ws;
+          if (ownsConnection) {
+            this._identifierConnections.delete(identifier);
+          }
+          await abortIfClosed('after router registration', {
+            deregister: ownsConnection,
+            releaseSlot: ownsConnection,
+          });
+          return;
+        }
 
         const socketInfo: SocketInfo = {
           serverId: websocketServerConfig.id,
@@ -791,6 +855,8 @@ export class WebsocketNetworkConnection implements INetworkConnection {
         );
 
         // Register all websocket events
+        ws.removeListener('close', onEarlyClose);
+        ws.removeListener('error', onEarlyError);
         this._registerWebsocketEvents(identifier, ws, pingInterval, connLogger);
 
         // Connection is now fully established "all the way".
@@ -832,6 +898,11 @@ export class WebsocketNetworkConnection implements INetworkConnection {
             { error: errorMessageOf(error) },
           );
         }
+      }
+    } finally {
+      ws.removeListener('close', onEarlyClose);
+      if (ws.readyState === WebSocket.CLOSED) {
+        ws.removeListener('error', onEarlyError);
       }
     }
   }
